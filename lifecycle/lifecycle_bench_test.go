@@ -1,34 +1,18 @@
 package lifecycle
 
 import (
-	"sync"
-	"syscall"
+	"context"
 	"testing"
 )
 
-func resetForBench() {
-	mu.Lock()
-	registered = [phaseCount]phaseHooks{}
-	done = make(chan struct{})
-	cleanupOnce = sync.Once{}
-	listenOnce = sync.Once{}
-	stopping = false
-	cleanupErr = nil
-	timeout = 0
-	phaseDelay = 0
-	forceSignal = syscall.SIGTERM
-	forceQuitFn = forceQuit
-	mu.Unlock()
-}
-
 func BenchmarkCleanup_SyncHooks(b *testing.B) {
 	b.ReportAllocs()
-	for range b.N {
-		resetForBench()
-		Register(func() error { return nil })
-		Register(func() error { return nil })
-		Register(func() error { return nil })
-		if err := Cleanup(); err != nil {
+	for b.Loop() {
+		lifecycle := New(WithPhaseDelay(0))
+		lifecycle.Register(noop)
+		lifecycle.Register(noop)
+		lifecycle.Register(noop)
+		if err := lifecycle.Cleanup(context.Background()); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -36,12 +20,12 @@ func BenchmarkCleanup_SyncHooks(b *testing.B) {
 
 func BenchmarkCleanup_AsyncHooks(b *testing.B) {
 	b.ReportAllocs()
-	for range b.N {
-		resetForBench()
-		Register(func() error { return nil }, Async())
-		Register(func() error { return nil }, Async())
-		Register(func() error { return nil }, Drain(), Async())
-		if err := Cleanup(); err != nil {
+	for b.Loop() {
+		lifecycle := New(WithPhaseDelay(0))
+		lifecycle.Register(noop, Async())
+		lifecycle.Register(noop, Async())
+		lifecycle.Register(noop, Drain(), Async())
+		if err := lifecycle.Cleanup(context.Background()); err != nil {
 			b.Fatal(err)
 		}
 	}

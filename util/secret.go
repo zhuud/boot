@@ -64,8 +64,8 @@ func RandomString(n int) string {
 	return randomString(n, letterBytes)
 }
 
-// RandomDigits 用 crypto/rand 生成长度为 n 的数字串。n<=0 时返回空串。
-func RandomDigits(n int) string {
+// RandomDigit 用 crypto/rand 生成长度为 n 的数字串。n<=0 时返回空串。
+func RandomDigit(n int) string {
 	return randomString(n, digitBytes)
 }
 

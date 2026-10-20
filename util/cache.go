@@ -1,4 +1,3 @@
-// Package utils 提供无状态的字符串、切片、时间与缓存键工具函数。
 package util
 
 import (

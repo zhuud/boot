@@ -5,8 +5,17 @@ linters:
   enable:
     - errcheck
     - govet
-    - staticcheck
+    - ineffassign
     - revive
+    - staticcheck
+    - unused
+  settings:
+    revive:
+      enable-default-rules: true
+      rules:
+        - name: var-naming
+          # 仓库约定写 Id 不写 ID（go-code-style NAME-07）。
+          arguments: [["ID"], []]
 
 formatters:
   enable:
