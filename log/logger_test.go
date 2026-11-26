@@ -18,6 +18,49 @@ func restoreSlogDefault(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 }
 
+// TestSetSlogDefaultWithMultiSingle 验证零组恢复默认级别，一组直接应用该路配置。
+func TestSetSlogDefaultWithMultiSingle(t *testing.T) {
+	restoreSlogDefault(t)
+	var output bytes.Buffer
+	groups := [][]Option{{WithWriter(&output), WithLevel(slog.LevelWarn)}}
+	SetSlogDefaultWithMulti("orders", "test", groups...)
+	slog.Info("ignored")
+	slog.Warn("retry")
+	if got := mustJSONObject(t, output.Bytes()); got["msg"] != "retry" {
+		t.Fatalf("single output message = %v; want retry", got["msg"])
+	}
+	SetSlogDefaultWithMulti("orders", "test")
+	if logger := slog.Default(); !logger.Enabled(t.Context(), slog.LevelInfo) || logger.Enabled(t.Context(), slog.LevelDebug) {
+		t.Fatal("zero outputs: want default Info threshold")
+	}
+}
+
+// TestSetSlogDefaultWithMulti 验证两路等级互斥，且每路都保留公共字段与脱敏配置。
+func TestSetSlogDefaultWithMulti(t *testing.T) {
+	restoreSlogDefault(t)
+	var normal, warnings bytes.Buffer
+	SetSlogDefaultWithMulti("orders", "test",
+		[]Option{WithWriter(&normal), WithDropFunc(func(_ context.Context, r slog.Record) bool { return r.Level >= slog.LevelWarn })},
+		[]Option{WithWriter(&warnings), WithLevel(slog.LevelWarn)},
+	)
+	slog.Info("accepted", "token", "secret")
+	slog.Warn("retry", "token", "secret")
+	for _, tt := range []struct {
+		output *bytes.Buffer
+		msg    string
+	}{{&normal, "accepted"}, {&warnings, "retry"}} {
+		lines := jsonLines(t, tt.output.Bytes())
+		if len(lines) != 1 {
+			t.Fatalf("%s: got %d records; want 1", tt.msg, len(lines))
+		}
+		record := mustJSONObject(t, tt.output.Bytes())
+		attrs, ok := record["attrs"].(map[string]any)
+		if record["msg"] != tt.msg || record["service"] != "orders" || record["env"] != "test" || !ok || attrs["token"] != "***" {
+			t.Fatalf("record = %v; want %s with service, env and masked token", record, tt.msg)
+		}
+	}
+}
+
 func TestSetSlogDefault_AppliesRecommendedDefaults(t *testing.T) {
 	restoreSlogDefault(t)
 	var output bytes.Buffer

@@ -1,257 +1,160 @@
-package lifecycle
+package lifecycle_test
 
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
+
+	"github.com/zhuud/boot/lifecycle"
 )
 
-func TestHook_Call_ReturnsError(t *testing.T) {
-	t.Parallel()
-	want := errors.New("fail")
-	hook := Hook(func(context.Context) error { return want })
-	if err := hook.Call(context.Background()); !errors.Is(err, want) {
-		t.Fatalf("Call error = %v; want %v", err, want)
+// TestHookRun 检查单个钩子的空值、错误透传与异常隔离。
+func TestHookRun(t *testing.T) {
+	failure := errors.New("close failed")
+	tests := []struct {
+		name      string
+		hook      lifecycle.Hook
+		wantErr   error
+		panicText string
+	}{
+		{name: "nil"}, {name: "error", hook: func(context.Context) error { return failure }, wantErr: failure},
+		{name: "panic", hook: func(context.Context) error { panic("broken") }, panicText: "broken"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.hook.Run(t.Context())
+			if tt.panicText != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.panicText) {
+					t.Fatalf("Run() = %v; want panic containing %q", err, tt.panicText)
+				}
+				return
+			}
+			if err != tt.wantErr {
+				t.Fatalf("Run() = %v; want %v", err, tt.wantErr)
+			}
+		})
 	}
 }
 
-func TestHook_Call_RecoversPanic(t *testing.T) {
-	t.Parallel()
-	hook := Hook(func(context.Context) error { panic("boom") })
-	err := hook.Call(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "hook panic: boom") {
-		t.Fatalf("Call error = %v; want hook panic: boom", err)
-	}
-}
-
-func TestHook_Call_NilFunc(t *testing.T) {
-	t.Parallel()
-	var hook Hook
-	err := hook.Call(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "hook panic:") {
-		t.Fatalf("Call error = %v; want hook panic", err)
-	}
-}
-
-func TestAwait_PrefersReadyResult(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	want := errors.New("ready")
-	result := make(chan error, 1)
-	result <- want
-	if err := await(ctx, result); !errors.Is(err, want) {
-		t.Fatalf("await error = %v; want %v", err, want)
-	}
-}
-
-func TestAwait_ContextDoneReturnsNil(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := await(ctx, make(chan error)); err != nil {
-		t.Fatalf("await error = %v; want nil", err)
-	}
-}
-
-func TestHooks_Run_InOrder(t *testing.T) {
-	t.Parallel()
-	var order []int
-	hooks := Hooks{
-		func(context.Context) error { order = append(order, 1); return nil },
-		func(context.Context) error { order = append(order, 2); return nil },
-		func(context.Context) error { order = append(order, 3); return nil },
-	}
-	if err := hooks.Run(context.Background()); err != nil {
-		t.Fatalf("Run error = %v; want nil", err)
-	}
-	if len(order) != 3 || order[0] != 1 || order[1] != 2 || order[2] != 3 {
-		t.Fatalf("order = %v; want [1 2 3]", order)
-	}
-}
-
-func TestHooks_Run_JoinsErrors(t *testing.T) {
-	t.Parallel()
+// TestHooksTraversal 检查逆序执行不改变后续正序执行，且两种顺序都收集所有错误。
+func TestHooksTraversal(t *testing.T) {
+	var calls []int
 	first, second := errors.New("first"), errors.New("second")
-	hooks := Hooks{
-		func(context.Context) error { return first },
-		func(context.Context) error { return second },
-	}
-	err := hooks.Run(context.Background())
-	if !errors.Is(err, first) || !errors.Is(err, second) {
-		t.Fatalf("Run error = %v; want first and second", err)
-	}
-	if got, want := err.Error(), "first\nsecond"; got != want {
-		t.Fatalf("Run error = %q; want %q", got, want)
-	}
-}
-
-func TestHooks_Run_DoesNotStartAfterCancel(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	var started atomic.Int32
-	hooks := Hooks{
-		func(context.Context) error {
-			started.Add(1)
-			cancel()
-			return nil
-		},
-		func(context.Context) error {
-			started.Add(1)
-			return nil
-		},
-	}
-	if err := hooks.Run(ctx); err != nil {
-		t.Fatalf("Run error = %v; want nil", err)
-	}
-	if got := started.Load(); got != 1 {
-		t.Fatalf("started = %d; want 1", got)
-	}
-}
-
-func TestHooks_Run_DoesNotWaitForBlockedHook(t *testing.T) {
-	t.Parallel()
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	hooks := Hooks{func(context.Context) error {
-		<-release
-		return errors.New("late")
-	}}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := hooks.Run(ctx)
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("Run elapsed %v; want to stop waiting", elapsed)
-	}
-	if err != nil {
-		t.Fatalf("Run error = %v; want nil", err)
-	}
-}
-
-func TestHooks_Run_PanicDoesNotStopLaterHook(t *testing.T) {
-	t.Parallel()
-	var ran atomic.Bool
-	hooks := Hooks{
-		func(context.Context) error { panic("boom") },
-		func(context.Context) error { ran.Store(true); return nil },
-	}
-	err := hooks.Run(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "hook panic: boom") {
-		t.Fatalf("Run error = %v; want hook panic: boom", err)
-	}
-	if !ran.Load() {
-		t.Fatal("later hook did not run")
-	}
-}
-
-func TestHooks_RunLIFO(t *testing.T) {
-	t.Parallel()
-	var order []int
-	hooks := Hooks{
-		func(context.Context) error { order = append(order, 1); return nil },
-		func(context.Context) error { order = append(order, 2); return nil },
-		func(context.Context) error { order = append(order, 3); return nil },
-	}
-	if err := hooks.RunLIFO(context.Background()); err != nil {
-		t.Fatalf("RunLIFO error = %v; want nil", err)
-	}
-	if len(order) != 3 || order[0] != 3 || order[1] != 2 || order[2] != 1 {
-		t.Fatalf("order = %v; want [3 2 1]", order)
-	}
-}
-
-func TestHooks_RunAsync_StartsBeforeWait(t *testing.T) {
-	t.Parallel()
-	release := make(chan struct{})
-	var closeOnce sync.Once
-	closeRelease := func() { closeOnce.Do(func() { close(release) }) }
-	t.Cleanup(closeRelease)
-	started := make(chan struct{}, 2)
-	hooks := Hooks{
-		func(context.Context) error { started <- struct{}{}; <-release; return nil },
-		func(context.Context) error { started <- struct{}{}; <-release; return nil },
-	}
-	wait := hooks.RunAsync(context.Background())
-	for i := range 2 {
-		select {
-		case <-started:
-		case <-time.After(time.Second):
-			t.Fatalf("started = %d; want 2 before wait", i)
+	hooks := lifecycle.Hooks{func(context.Context) error { calls = append(calls, 1); return first }, nil, func(context.Context) error { calls = append(calls, 2); return second }}
+	for _, run := range []lifecycle.Hook{hooks.RunLIFO, hooks.Run} {
+		if err := run(t.Context()); !errors.Is(err, first) || !errors.Is(err, second) {
+			t.Fatalf("run() = %v; want both errors", err)
 		}
 	}
-	closeRelease()
-	if err := wait(context.Background()); err != nil {
-		t.Fatalf("wait error = %v; want nil", err)
+	if !slices.Equal(calls, []int{2, 1, 1, 2}) {
+		t.Fatalf("calls = %v; want [2 1 1 2]", calls)
 	}
 }
 
-func TestHooks_RunAsync_JoinsErrors(t *testing.T) {
-	t.Parallel()
-	first, second := errors.New("first"), errors.New("second")
-	hooks := Hooks{
-		func(context.Context) error { return first },
-		func(context.Context) error { return second },
-	}
-	err := hooks.RunAsync(context.Background())(context.Background())
-	if !errors.Is(err, first) || !errors.Is(err, second) {
-		t.Fatalf("wait error = %v; want first and second", err)
-	}
-}
-
-func TestHooks_RunAsync_Empty(t *testing.T) {
-	t.Parallel()
-	if err := Hooks(nil).RunAsync(context.Background())(context.Background()); err != nil {
-		t.Fatalf("wait error = %v; want nil", err)
-	}
-}
-
-func TestHooks_RunAsync_DoesNotWait(t *testing.T) {
-	t.Parallel()
-	release := make(chan struct{})
-	var closeOnce sync.Once
-	closeRelease := func() { closeOnce.Do(func() { close(release) }) }
-	t.Cleanup(closeRelease)
-	finished := make(chan struct{})
-	hooks := Hooks{func(context.Context) error {
-		<-release
-		close(finished)
-		return errors.New("late")
-	}}
-	wait := hooks.RunAsync(context.Background())
-	ctx, cancel := context.WithCancel(context.Background())
+// TestHooksAlreadyCanceled 验证取消只在阻止派发时产生错误，nil 元素仍算一次派发。
+func TestHooksAlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	start := time.Now()
-	err := wait(ctx)
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("wait elapsed %v; want to stop waiting", elapsed)
+	tests := []struct {
+		name  string
+		hooks lifecycle.Hooks
+		want  error
+	}{
+		{name: "empty"},
+		{name: "nil hook", hooks: lifecycle.Hooks{nil}, want: context.Canceled},
+		{name: "not started", hooks: lifecycle.Hooks{func(context.Context) error {
+			t.Error("hook started after cancellation")
+			return nil
+		}}, want: context.Canceled},
 	}
-	if err != nil {
-		t.Fatalf("wait error = %v; want nil", err)
-	}
-	closeRelease()
-	select {
-	case <-finished:
-	case <-time.After(time.Second):
-		t.Fatal("abandoned hook did not finish")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, err := range []error{tt.hooks.Run(ctx), tt.hooks.RunLIFO(ctx), tt.hooks.RunAsync(ctx)()} {
+				if !errors.Is(err, tt.want) {
+					t.Fatalf("canceled run = %v; want %v", err, tt.want)
+				}
+			}
+		})
 	}
 }
 
-func TestHooks_Run_CanBeRegisteredAsHook(t *testing.T) {
-	t.Parallel()
-	var order []string
-	inner := Hooks{func(context.Context) error { order = append(order, "inner"); return nil }}
-	lifecycle := New(WithPhaseDelay(0))
-	lifecycle.Register(inner.Run)
-	lifecycle.Register(func(context.Context) error { order = append(order, "outer"); return nil })
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
+// TestRunAsyncEmptyWait 验证空集合的等待函数在取消前后都可重复调用。
+func TestRunAsyncEmptyWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	wait := (lifecycle.Hooks{}).RunAsync(ctx)
+	if wait == nil {
+		t.Fatal("RunAsync(empty) returned nil; want callable wait")
 	}
-	if len(order) != 2 || order[0] != "outer" || order[1] != "inner" {
-		t.Fatalf("order = %v; want [outer inner]", order)
+	if err := wait(); err != nil {
+		t.Fatalf("wait() = %v; want nil", err)
 	}
+	cancel()
+	if err := wait(); err != nil {
+		t.Fatalf("wait() after cancel = %v; want nil", err)
+	}
+}
+
+// TestRunAsyncConcurrentWait 验证等待前已派发钩子，并发等待者共享同一次执行的结果。
+func TestRunAsyncConcurrentWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		failure := errors.New("close failed")
+		wait := (lifecycle.Hooks{func(context.Context) error {
+			close(started)
+			<-release
+			return failure
+		}}).RunAsync(t.Context())
+		<-started
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { results <- wait() }()
+		}
+		close(release)
+		first, second := <-results, <-results
+		if !errors.Is(first, failure) || first != second {
+			t.Fatalf("wait() = (%v, %v); want same result containing %v", first, second, failure)
+		}
+	})
+}
+
+// TestRunAsyncReadyBeforeCancel 验证取消后仍优先读取已投递的成功结果。
+func TestRunAsyncReadyBeforeCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		wait := (lifecycle.Hooks{nil, func(context.Context) error { return nil }}).RunAsync(ctx)
+		synctest.Wait()
+		cancel()
+		if err := wait(); err != nil {
+			t.Fatalf("wait() = %v; want nil", err)
+		}
+	})
+}
+
+// TestHooksCanceledWait 验证取消等待后仍保留已收集的错误。
+func TestHooksCanceledWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		defer close(release)
+		failure := errors.New("ready")
+		late := errors.New("late")
+		hooks := lifecycle.Hooks{func(context.Context) error { return failure }, func(context.Context) error { <-release; return late }}
+		wait := hooks.RunAsync(ctx)
+		serial := make(chan error, 1)
+		go func() {
+			serial <- append(slices.Clone(hooks), func(context.Context) error { t.Error("unexpected serial hook after cancellation"); return nil }).Run(ctx)
+		}()
+		synctest.Wait()
+		cancel()
+		for _, err := range []error{<-serial, wait(), wait()} {
+			if !errors.Is(err, failure) || errors.Is(err, late) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("result = %v; want ready and canceled, not late", err)
+			}
+		}
+	})
 }

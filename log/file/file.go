@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"gopkg.in/natefinch/lumberjack.v2"
 )
@@ -43,15 +42,12 @@ func WithLocalTime(enabled bool) Option {
 	return func(writer *lumberjack.Logger) { writer.LocalTime = enabled }
 }
 
-// NewWriter 校验后返回原始 [*lumberjack.Logger]。filename 在扩展名前拼接主机名和 pid。
+// NewWriter 校验后返回原始 [*lumberjack.Logger]，使用调用方传入的文件路径。
 // 构造时创建目录并试打开文件；目录或权限错误在此时返回。
+// 同一进程内写同一路径的调用方应共享一个 Writer，避免多个实例独立轮转同一文件。
 func NewWriter(filename string, options ...Option) (*lumberjack.Logger, error) {
-	unique, err := uniqueFilename(filename)
-	if err != nil {
-		return nil, err
-	}
 	writer := &lumberjack.Logger{
-		Filename:  unique,
+		Filename:  filename,
 		MaxSize:   defaultMaxSize,
 		LocalTime: true,
 	}
@@ -68,49 +64,27 @@ func NewWriter(filename string, options ...Option) (*lumberjack.Logger, error) {
 
 func validate(writer *lumberjack.Logger) error {
 	if writer.Filename == "" {
-		return fmt.Errorf("file: filename must not be empty")
+		return fmt.Errorf("filename must not be empty")
 	}
 	if writer.MaxSize <= 0 {
-		return fmt.Errorf("file: maxSize must be > 0")
+		return fmt.Errorf("maxSize must be > 0")
 	}
 	if writer.MaxBackups < 0 {
-		return fmt.Errorf("file: maxBackups must be >= 0")
+		return fmt.Errorf("maxBackups must be >= 0")
 	}
 	if writer.MaxAge < 0 {
-		return fmt.Errorf("file: maxAge must be >= 0")
+		return fmt.Errorf("maxAge must be >= 0")
 	}
 	dir := filepath.Dir(writer.Filename)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("file: mkdir %s: %w", dir, err)
+		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 	file, err := os.OpenFile(writer.Filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		return fmt.Errorf("file: open %s: %w", writer.Filename, err)
+		return fmt.Errorf("open %s: %w", writer.Filename, err)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("file: close %s: %w", writer.Filename, err)
+		return fmt.Errorf("close %s: %w", writer.Filename, err)
 	}
 	return nil
-}
-
-func uniqueFilename(filename string) (string, error) {
-	if filename == "" {
-		return "", fmt.Errorf("file: filename must not be empty")
-	}
-	host, err := os.Hostname()
-	if err != nil || host == "" {
-		host = "unknown"
-	}
-	host = strings.Map(func(r rune) rune {
-		if r == filepath.Separator || r == '/' || r == '\\' || r < 32 {
-			return '-'
-		}
-		return r
-	}, host)
-	if host == "" {
-		host = "unknown"
-	}
-	ext := filepath.Ext(filename)
-	stem := strings.TrimSuffix(filename, ext)
-	return fmt.Sprintf("%s-%s-%d%s", stem, host, os.Getpid(), ext), nil
 }

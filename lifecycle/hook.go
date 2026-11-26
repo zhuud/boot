@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 )
 
-// Hook 是退出钩子。经 Cleanup 调用时，ctx 带有本次清理的截止时间，钩子应在 ctx 结束前返回。
-// 直接调用 [Hooks.Run] 或 [Hooks.RunAsync] 时使用调用方 ctx，不再另加超时。
+// Hook 是生命周期钩子；钩子应自行响应 ctx 的取消并及时返回。
 type Hook func(context.Context) error
 
-// Call 调用钩子，并把 panic 收成 error。
-func (h Hook) Call(ctx context.Context) (err error) {
+// Run 调用钩子，将 panic 转为错误。nil 钩子不执行。
+func (h Hook) Run(ctx context.Context) (err error) {
+	if h == nil {
+		return nil
+	}
 	defer func() {
 		if v := recover(); v != nil {
 			err = fmt.Errorf("hook panic: %v", v)
@@ -21,58 +24,85 @@ func (h Hook) Call(ctx context.Context) (err error) {
 	return h(ctx)
 }
 
-// Hooks 是一组钩子，可按注册顺序、LIFO 或并行执行。
+// Hooks 是一组按注册顺序保存的生命周期钩子。空集合无论 ctx 是否已取消都返回成功；
+// nil 元素也参与派发，派发后由 [Hook.Run] 作为空操作处理。
 type Hooks []Hook
 
-// Run 按切片顺序逐个同步调用。每次启动前检查 ctx，已结束则不再启动后面的钩子。
-// 当前钩子与 ctx 竞速：ctx 结束后不再等待，未返回的留在后台。
-// 返回已完成钩子的聚合错误，不含 ctx.Err()；方法值可直接当作 [Hook] 注册。
-func (h Hooks) Run(ctx context.Context) error {
+// Run 按注册顺序执行钩子，遇错继续；全部成功才返回 nil。
+// 因取消而停止派发或等待时，将 ctx.Err() 与已收集的错误合并。已启动的钩子须自行响应取消。
+func (hooks Hooks) Run(ctx context.Context) error {
+	if len(hooks) == 0 {
+		return nil
+	}
+	// 同时最多等待一个钩子；取消后留下的缓冲位可接收它的迟到结果。
+	result := make(chan error, 1)
 	var errs []error
-	for i := 0; i < len(h) && ctx.Err() == nil; i++ {
-		result := make(chan error, 1)
-		go func() { result <- h[i].Call(ctx) }()
-		errs = append(errs, await(ctx, result))
+	for _, hook := range hooks {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		go func() { result <- hook.Run(ctx) }()
+		received, err := await(ctx, result)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if !received {
+			break
+		}
 	}
 	return errors.Join(errs...)
 }
 
-// RunLIFO 倒序 [Hooks.Run]，用于清理：后注册的先停。
-func (h Hooks) RunLIFO(ctx context.Context) error {
-	reversed := slices.Clone(h)
+// RunLIFO 按注册逆序执行钩子，不改变原切片；其余行为同 [Hooks.Run]。
+func (hooks Hooks) RunLIFO(ctx context.Context) error {
+	reversed := slices.Clone(hooks)
 	slices.Reverse(reversed)
 	return reversed.Run(ctx)
 }
 
-// RunAsync 立即并行启动全部钩子，即使 ctx 已经结束。返回收集函数：调用它才等待并聚合结果，ctx 结束后不再等待。
-// 未完成的结果记为 nil，不含 ctx.Err()。拆成两步是为了在启动与收集之间插入同步钩子。
-// 结果 channel 有足够缓冲，被放弃的钩子事后写入不阻塞。
-func (h Hooks) RunAsync(ctx context.Context) (wait func(context.Context) error) {
-	results := make(chan error, len(h))
-	for _, hook := range h {
-		go func() { results <- hook.Call(ctx) }()
+// RunAsync 并发启动钩子，每次启动前检查取消。返回的等待函数可并发或重复调用，共享首次结果。
+// 空集合不派发任务，也不创建结果通道；返回的等待函数始终立即返回 nil。
+// 非空集合的等待函数仅在收齐全部成功结果时返回 nil；取消导致未完成时，合并 ctx.Err() 与已收集的错误。
+func (hooks Hooks) RunAsync(ctx context.Context) (wait func() error) {
+	total := len(hooks)
+	if total == 0 {
+		return func() error { return nil }
 	}
-	return func(ctx context.Context) error {
+	results := make(chan error, total)
+	for _, hook := range hooks {
+		if ctx.Err() != nil {
+			break
+		}
+		go func() { results <- hook.Run(ctx) }()
+	}
+	return sync.OnceValue(func() error {
 		var errs []error
-		for range h {
-			errs = append(errs, await(ctx, results))
+		// 只有取消才会少派发；此时 await 收完已就绪结果后返回取消原因。
+		for range total {
+			received, err := await(ctx, results)
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if !received {
+				break
+			}
 		}
 		return errors.Join(errs...)
-	}
+	})
 }
 
-// await 等待一个钩子结果；ctx 结束时不再等待，返回 nil。
-func await(ctx context.Context, result <-chan error) error {
-	// 先非阻塞读一次，避免 ctx 已结束时 select 随机丢掉刚完成的钩子错误。
+// await 等待钩子结果；取消时优先取已就绪的结果，否则返回取消原因并标记未收到结果。
+func await(ctx context.Context, result <-chan error) (received bool, err error) {
 	select {
 	case err := <-result:
-		return err
-	default:
-	}
-	select {
-	case err := <-result:
-		return err
+		return true, err
 	case <-ctx.Done():
-		return nil
+		select {
+		case err := <-result:
+			return true, err
+		default:
+			return false, ctx.Err()
+		}
 	}
 }

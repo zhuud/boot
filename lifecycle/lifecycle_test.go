@@ -1,869 +1,338 @@
-package lifecycle
+package lifecycle_test
 
 import (
 	"context"
 	"errors"
-	"os"
-	"strings"
-	"sync"
+	"fmt"
+	"slices"
 	"sync/atomic"
-	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/zhuud/boot/lifecycle"
 )
 
-func noop(context.Context) error { return nil }
+// Example 演示先摘流，再按注册逆序释放依赖。
+func Example() {
+	owner := lifecycle.New(lifecycle.WithPhaseDelay(0))
+	for _, name := range []string{"database", "worker", "listener"} {
+		var options []lifecycle.HookOption
+		if name == "listener" {
+			options = append(options, lifecycle.Drain())
+		}
+		owner.Register(func(context.Context) error { fmt.Println(name); return nil }, options...)
+	}
+	fmt.Println(owner.Cleanup(context.Background()))
+	// Output:
+	// listener
+	// worker
+	// database
+	// <nil>
+}
+
+// TestNewDefaults 验证默认实例的预算、阶段间隔和完成通知。
+func TestNewDefaults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner := lifecycle.New()
+		done := owner.Done()
+		if done == nil || owner.Done() != done {
+			t.Fatal("Done before cleanup is nil or unstable; want one stable channel")
+		}
+		select {
+		case <-done:
+			t.Fatal("Done before cleanup is closed; want open")
+		default:
+		}
+		start := time.Now()
+		var deadline time.Time
+		if !owner.TryRegister(func(ctx context.Context) error { deadline, _ = ctx.Deadline(); return nil }, lifecycle.Drain()) {
+			t.Fatal("TryRegister before cleanup = false; want true")
+		}
+		owner.Register(nil)
+		if err := owner.Cleanup(t.Context()); err != nil || deadline.Sub(start) != lifecycle.DefaultTimeout || time.Since(start) != 2500*time.Millisecond {
+			t.Fatalf("cleanup=%v budget=%v elapsed=%v; want nil, %v, 2.5s", err, deadline.Sub(start), time.Since(start), lifecycle.DefaultTimeout)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("Done after cleanup is open; want closed")
+		}
+	})
+}
+
+// TestPhaseBarrier 验证同阶段异步与串行可重叠，下一阶段等待两者且继续收集错误。
+func TestPhaseBarrier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner := lifecycle.New(nil, lifecycle.WithPhaseDelay(0))
+		started, release := make(chan struct{}), make(chan struct{})
+		var calls []string
+		first, second := errors.New("drain"), errors.New("cleanup")
+		owner.Register(func(context.Context) error { close(started); <-release; return first }, lifecycle.Drain(), lifecycle.Async())
+		owner.Register(func(context.Context) error { <-started; calls = append(calls, "serial"); return nil }, lifecycle.Drain())
+		owner.Register(func(context.Context) error { calls = append(calls, "cleanup"); return second }, nil)
+		result := make(chan error, 1)
+		go func() { result <- owner.Cleanup(t.Context()) }()
+		synctest.Wait()
+		before := slices.Clone(calls)
+		close(release)
+		err := <-result
+		if !slices.Equal(before, []string{"serial"}) || !slices.Equal(calls, []string{"serial", "cleanup"}) || !errors.Is(err, first) || !errors.Is(err, second) {
+			t.Fatalf("before=%v after=%v err=%v; want [serial], [serial cleanup], both errors", before, calls, err)
+		}
+	})
+}
+
+// TestCleanupDeadline 检查阻塞钩子不阻碍协调器按较早期限结束，迟到注册独立运行。
+func TestCleanupDeadline(t *testing.T) {
+	tests := []struct {
+		name           string
+		parent, budget time.Duration
+	}{{"parent", time.Second, time.Hour}, {"owner", time.Hour, time.Second}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := lifecycle.New(lifecycle.WithTimeout(tt.budget), lifecycle.WithTimeout(0))
+				ctx, cancel := context.WithTimeout(t.Context(), tt.parent)
+				defer cancel()
+				release := make(chan struct{})
+				defer close(release)
+				started := make(chan struct{})
+				var calls atomic.Int32
+				owner.Register(func(context.Context) error { t.Error("unexpected serial hook after deadline"); return nil })
+				owner.Register(func(context.Context) error { calls.Add(1); close(started); <-release; return nil })
+				start := time.Now()
+				results := make(chan error, 2)
+				go func() { results <- owner.Cleanup(ctx) }()
+				<-started
+				if owner.TryRegister(nil) {
+					t.Fatal("TryRegister after freeze = true; want false")
+				}
+				late := make(chan error, 1)
+				owner.Register(func(ctx context.Context) error { late <- ctx.Err(); return nil })
+				if err := <-late; err != nil {
+					t.Fatalf("late context = %v; want nil", err)
+				}
+				// 先让虚拟时钟推进到截止点，再检查重复调用返回同一结果。
+				time.Sleep(time.Second)
+				synctest.Wait()
+				go func() { results <- owner.Cleanup(t.Context()) }()
+				for range 2 {
+					if err := <-results; !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("Cleanup() = %v; want deadline", err)
+					}
+				}
+				select {
+				case <-owner.Done():
+				default:
+					t.Fatal("Done open after Cleanup; want closed")
+				}
+				if elapsed := time.Since(start); elapsed != time.Second || calls.Load() != 1 {
+					t.Fatalf("elapsed=%v calls=%d; want 1s, 1", elapsed, calls.Load())
+				}
+			})
+		})
+	}
+}
+
+// TestCleanupCollectsReadyParallelError 验证串行等待被取消时仍收集并行错误，迟到结果不改写清理结果。
+func TestCleanupCollectsReadyParallelError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner := lifecycle.New()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		readyErr, lateErr := errors.New("parallel failed"), errors.New("serial failed late")
+		release := make(chan struct{})
+		owner.Register(func(context.Context) error { return readyErr }, lifecycle.Async())
+		owner.Register(func(context.Context) error { <-release; return lateErr })
+		result := make(chan error, 1)
+		go func() { result <- owner.Cleanup(ctx) }()
+		synctest.Wait()
+		cancel()
+		err := <-result
+		close(release)
+		synctest.Wait()
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, readyErr) || errors.Is(err, lateErr) {
+			t.Fatalf("Cleanup() = %v; want cancellation and parallel failure only", err)
+		}
+		if again := owner.Cleanup(t.Context()); again != err {
+			t.Fatalf("second Cleanup() = %v; want cached result %v", again, err)
+		}
+	})
+}
+
+// TestCleanupAlreadyCanceled 验证空队列无需清理，非空队列则报告取消且不启动钩子。
+func TestCleanupAlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	owner := lifecycle.New()
+	if err := owner.Cleanup(ctx); err != nil {
+		t.Fatalf("empty Cleanup = %v; want nil", err)
+	}
+	owner = lifecycle.New()
+	hook := func(context.Context) error { t.Error("unexpected hook after cancellation"); return nil }
+	owner.Register(hook)
+	owner.Register(hook, lifecycle.Async())
+	if err := owner.Cleanup(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Cleanup = %v; want canceled", err)
+	}
+}
+
+// TestHookCancellationIsLocal 验证单个钩子的取消错误不会阻止未取消的后续阶段。
+func TestHookCancellationIsLocal(t *testing.T) {
+	owner := lifecycle.New(lifecycle.WithPhaseDelay(0))
+	owner.Register(func(context.Context) error { return context.Canceled }, lifecycle.Drain(), lifecycle.Async())
+	var released bool
+	owner.Register(func(context.Context) error { released = true; return nil })
+	err := owner.Cleanup(t.Context())
+	if !errors.Is(err, context.Canceled) || !released {
+		t.Fatalf("Cleanup() = %v, released = %t; want hook cancellation and resource released", err, released)
+	}
+}
+
+// TestPhaseDelayCancellation 检查阶段间取消后，下一阶段的串行和异步钩子均不启动。
+func TestPhaseDelayCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner := lifecycle.New()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		drained := make(chan struct{})
+		drainErr := errors.New("drain failed")
+		owner.Register(func(context.Context) error { close(drained); return drainErr }, lifecycle.Drain())
+		owner.Register(func(context.Context) error { t.Error("unexpected serial hook"); return nil })
+		owner.Register(func(context.Context) error { t.Error("unexpected async hook"); return nil }, lifecycle.Async())
+		result := make(chan error, 1)
+		go func() { result <- owner.Cleanup(ctx) }()
+		<-drained
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) || !errors.Is(err, drainErr) {
+			t.Fatalf("Cleanup() = %v; want cancellation and drain error", err)
+		}
+	})
+}
+
+// TestConcurrentCleanup 验证后续调用即使已取消，也等待首次清理并共享其结果。
+func TestConcurrentCleanup(t *testing.T) {
+	owner := lifecycle.New()
+	started, release := make(chan struct{}), make(chan struct{})
+	failure := errors.New("close failed")
+	var calls atomic.Int32
+	owner.Register(func(context.Context) error {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return failure
+	})
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- owner.Cleanup(t.Context()) }()
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	entered := make(chan struct{})
+	go func() {
+		close(entered)
+		second <- owner.Cleanup(ctx)
+	}()
+	<-entered
+	close(release)
+	got, again := <-first, <-second
+	if !errors.Is(got, failure) || again != got || calls.Load() != 1 {
+		t.Fatalf("Cleanup = (%v, %v), calls = %d; want same failure and one call", got, again, calls.Load())
+	}
+}
+
+// TestRegisterDuringFreeze 验证竞争注册时每个成功入队的钩子恰好执行一次，被拒绝的钩子不执行。
+func TestRegisterDuringFreeze(t *testing.T) {
+	owner := lifecycle.New()
+	const count = 32
+	var calls [count]atomic.Int32
+	var accepted [count]bool
+	start := make(chan struct{})
+	registered := make(chan int, count)
+	for i := range count {
+		go func() {
+			<-start
+			accepted[i] = owner.TryRegister(func(context.Context) error { calls[i].Add(1); return nil })
+			registered <- i
+		}()
+	}
+	cleaned := make(chan error, 1)
+	go func() { <-start; cleaned <- owner.Cleanup(t.Context()) }()
+	close(start)
+	if err := <-cleaned; err != nil {
+		t.Fatalf("Cleanup = %v; want nil", err)
+	}
+	for range count {
+		i := <-registered
+		var want int32
+		if accepted[i] {
+			want = 1
+		}
+		if got := calls[i].Load(); got != want {
+			t.Errorf("hook %d: accepted=%t calls=%d; want %d", i, accepted[i], got, want)
+		}
+	}
+}
 
 type closerFunc func() error
 
+// Close 执行测试资源的释放操作。
 func (f closerFunc) Close() error { return f() }
 
-// useFreshBootstrap 把进程级 Default 和占位实例换成新的 Lifecycle，避免用例互相污染。
-// SetDefault 只在被替换的实例就是 bootstrap 时迁移，所以两者必须一起换。
-func useFreshBootstrap(t *testing.T) *Lifecycle {
-	t.Helper()
-	defaultMu.Lock()
-	previousDefault := defaultLifecycle
-	previousBootstrap := bootstrap
-	fresh := New()
-	bootstrap = fresh
-	defaultLifecycle = fresh
-	defaultMu.Unlock()
-	t.Cleanup(func() {
-		defaultMu.Lock()
-		defaultLifecycle = previousDefault
-		bootstrap = previousBootstrap
-		defaultMu.Unlock()
-	})
-	return fresh
-}
-
-func TestNew(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name           string
-		options        []Option
-		wantTimeout    time.Duration
-		wantPhaseDelay time.Duration
-	}{
-		{name: "defaults", wantTimeout: DefaultTimeout, wantPhaseDelay: defaultPhaseDelay},
-		{name: "nil option", options: []Option{nil}, wantTimeout: DefaultTimeout, wantPhaseDelay: defaultPhaseDelay},
-		{name: "timeout", options: []Option{WithTimeout(time.Second)}, wantTimeout: time.Second, wantPhaseDelay: defaultPhaseDelay},
-		{name: "last timeout wins", options: []Option{WithTimeout(time.Second), WithTimeout(2 * time.Second)}, wantTimeout: 2 * time.Second, wantPhaseDelay: defaultPhaseDelay},
-		{name: "non-positive timeout ignored", options: []Option{WithTimeout(time.Second), WithTimeout(0), WithTimeout(-time.Second)}, wantTimeout: time.Second, wantPhaseDelay: defaultPhaseDelay},
-		{name: "phase delay", options: []Option{WithPhaseDelay(time.Second)}, wantTimeout: DefaultTimeout, wantPhaseDelay: time.Second},
-		{name: "phase delay disabled", options: []Option{WithPhaseDelay(time.Second), WithPhaseDelay(0)}, wantTimeout: DefaultTimeout, wantPhaseDelay: 0},
-		{name: "negative phase delay", options: []Option{WithPhaseDelay(-time.Second)}, wantTimeout: DefaultTimeout, wantPhaseDelay: -time.Second},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			lifecycle := New(tt.options...)
-			if lifecycle.timeout != tt.wantTimeout {
-				t.Fatalf("timeout = %v; want %v", lifecycle.timeout, tt.wantTimeout)
-			}
-			if lifecycle.phaseDelay != tt.wantPhaseDelay {
-				t.Fatalf("phaseDelay = %v; want %v", lifecycle.phaseDelay, tt.wantPhaseDelay)
-			}
-		})
-	}
-}
-
-func TestHookOptions(t *testing.T) {
-	t.Parallel()
-	registration := hookOptions{phase: phaseCleanup}
-	Drain()(&registration)
-	if registration.phase != phaseDrain {
-		t.Fatalf("phase = %v; want phaseDrain", registration.phase)
-	}
-	Async()(&registration)
-	if !registration.async {
-		t.Fatalf("async = %v; want true", registration.async)
-	}
-}
-
-func TestZeroValueCleanupPanics(t *testing.T) {
-	t.Parallel()
-	defer func() {
-		if recover() == nil {
-			t.Fatal("Cleanup did not panic; want unusable zero value")
+// TestDefaultOwnership 验证启动期接管和后续切换不改绑旧指针或完成通知。
+func TestDefaultOwnership(t *testing.T) {
+	bootstrap := lifecycle.Default()
+	t.Cleanup(func() { lifecycle.SetDefault(bootstrap) })
+	owner := lifecycle.New(lifecycle.WithPhaseDelay(0), lifecycle.WithTimeout(time.Second))
+	parallelStarted, serialStarted := make(chan struct{}), make(chan struct{})
+	lifecycle.Register(func(ctx context.Context) error {
+		close(parallelStarted)
+		select {
+		case <-serialStarted:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-	}()
-	var lifecycle Lifecycle
-	_ = lifecycle.Cleanup(context.Background())
-}
-
-func TestRegister_IgnoresNil(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	var ran atomic.Bool
-	lifecycle.Register(nil)
+	}, lifecycle.Drain(), lifecycle.Async())
+	lifecycle.Register(func(ctx context.Context) error {
+		select {
+		case <-parallelStarted:
+			close(serialStarted)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, lifecycle.Drain())
+	var closes int
 	lifecycle.RegisterCloser(nil)
-	lifecycle.Register(func(context.Context) error { ran.Store(true); return nil }, nil)
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if !ran.Load() {
-		t.Fatal("hook did not run")
-	}
-}
-
-func TestCleanup_SyncLIFO(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	var order []int
-	lifecycle.Register(func(context.Context) error { order = append(order, 1); return nil })
-	lifecycle.Register(func(context.Context) error { order = append(order, 2); return nil })
-	lifecycle.Register(func(context.Context) error { order = append(order, 3); return nil })
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if len(order) != 3 || order[0] != 3 || order[1] != 2 || order[2] != 1 {
-		t.Fatalf("order = %v; want [3 2 1]", order)
-	}
-}
-
-func TestCleanup_DrainBeforeCleanup(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	var mu sync.Mutex
-	var order []string
-	record := func(name string) Hook {
-		return func(context.Context) error {
-			mu.Lock()
-			order = append(order, name)
-			mu.Unlock()
+	lifecycle.RegisterCloser(closerFunc(func() error {
+		closes++
+		select {
+		case <-serialStarted:
 			return nil
+		default:
+			return errors.New("resource closed before drain")
 		}
+	}))
+	lifecycle.SetDefault(owner)
+	done := lifecycle.Done()
+	lifecycle.SetDefault(nil)
+	if lifecycle.Default() != owner {
+		t.Fatal("Default after nil replacement changed; want owner")
 	}
-	lifecycle.Register(record("drain-1"), Drain())
-	lifecycle.Register(record("drain-2"), Drain())
-	lifecycle.Register(record("cleanup-1"))
-	lifecycle.Register(record("cleanup-async"), Async())
-	lifecycle.Register(record("cleanup-2"))
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(order) != 5 || order[0] != "drain-2" || order[1] != "drain-1" {
-		t.Fatalf("order = %v; want drain prefix [drain-2 drain-1 ...]", order)
-	}
-	serialIndex := map[string]int{}
-	for i, name := range order[2:] {
-		serialIndex[name] = i
-	}
-	if serialIndex["cleanup-2"] > serialIndex["cleanup-1"] {
-		t.Fatalf("order = %v; want cleanup-2 before cleanup-1", order)
-	}
-	if _, ok := serialIndex["cleanup-async"]; !ok {
-		t.Fatalf("order = %v; want cleanup-async", order)
-	}
-}
-
-func TestCleanup_AsyncStartsWhileSerialRuns(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	release := make(chan struct{})
-	started := make(chan struct{}, 2)
-	var finished atomic.Int32
-	lifecycle.Register(func(context.Context) error {
-		started <- struct{}{}
-		<-release
-		finished.Add(1)
-		return nil
-	}, Async())
-	lifecycle.Register(func(context.Context) error {
-		started <- struct{}{}
-		<-release
-		finished.Add(1)
-		return nil
-	}, Async())
-	lifecycle.Register(func(context.Context) error {
-		for range 2 {
-			select {
-			case <-started:
-			case <-time.After(time.Second):
-				t.Fatal("async hook did not start before serial hook returned")
-			}
-		}
-		close(release)
-		return nil
-	})
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if got := finished.Load(); got != 2 {
-		t.Fatalf("finished = %d; want 2", got)
-	}
-}
-
-func TestCleanup_EmptyPhaseSkipsDelay(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(2 * time.Second))
-	lifecycle.Register(noop)
-	start := time.Now()
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if elapsed := time.Since(start); elapsed >= time.Second {
-		t.Fatalf("Cleanup elapsed %v; want empty phase to skip delay", elapsed)
-	}
-}
-
-func TestCleanup_NilContext(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithTimeout(time.Second), WithPhaseDelay(0))
-	var hasDeadline bool
-	lifecycle.Register(func(ctx context.Context) error {
-		_, hasDeadline = ctx.Deadline()
-		return nil
-	})
-	if err := lifecycle.Cleanup(nil); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if !hasDeadline {
-		t.Fatal("hook ctx has no deadline")
-	}
-}
-
-func TestCleanup_HookDeadlineFromTimeout(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithTimeout(time.Second), WithPhaseDelay(0))
-	var remain time.Duration
-	start := time.Now()
-	lifecycle.Register(func(ctx context.Context) error {
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			t.Fatal("hook ctx has no deadline")
-		}
-		remain = deadline.Sub(start)
-		return nil
-	})
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if remain <= 0 || remain > time.Second+200*time.Millisecond {
-		t.Fatalf("deadline in %v; want about 1s", remain)
-	}
-}
-
-func TestCleanup_CallerDeadlineWins(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithTimeout(5*time.Second), WithPhaseDelay(0))
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	var remain time.Duration
-	start := time.Now()
-	lifecycle.Register(func(hookCtx context.Context) error {
-		deadline, ok := hookCtx.Deadline()
-		if !ok {
-			t.Fatal("hook ctx has no deadline")
-		}
-		remain = deadline.Sub(start)
-		return nil
-	})
-	if err := lifecycle.Cleanup(ctx); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if remain > 2*time.Second {
-		t.Fatalf("deadline in %v; want caller deadline", remain)
-	}
-}
-
-func TestCleanup_Idempotent(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	want := errors.New("cleanup failed")
-	var runs atomic.Int32
-	lifecycle.Register(func(context.Context) error { runs.Add(1); return nil }, Drain())
-	lifecycle.Register(func(context.Context) error { runs.Add(1); return want })
-	lifecycle.Register(func(context.Context) error { runs.Add(1); return nil }, Async())
-	first := lifecycle.Cleanup(context.Background())
-	second := lifecycle.Cleanup(context.Background())
-	if !errors.Is(first, want) || !errors.Is(second, want) {
-		t.Fatalf("Cleanup error = %v then %v; want %v", first, second, want)
-	}
-	if got := runs.Load(); got != 3 {
-		t.Fatalf("runs = %d; want 3", got)
-	}
-}
-
-func TestCleanup_ConcurrentCallsRunHooksOnce(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	want := errors.New("cleanup failed")
-	release := make(chan struct{})
-	started := make(chan struct{})
-	var runs atomic.Int32
-	var startOnce sync.Once
-	lifecycle.Register(func(context.Context) error {
-		if runs.Add(1) == 1 {
-			startOnce.Do(func() { close(started) })
-		}
-		<-release
-		return want
-	})
-
-	const callers = 10
-	errc := make(chan error, callers)
-	var wg sync.WaitGroup
-	for range callers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errc <- lifecycle.Cleanup(context.Background())
-		}()
+	next := lifecycle.New()
+	lifecycle.SetDefault(next)
+	if err := lifecycle.Cleanup(t.Context()); err != nil || closes != 0 {
+		t.Fatalf("next cleanup=%v closes=%d; want nil, 0", err, closes)
 	}
 	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("hook did not start")
-	}
-	close(release)
-	wg.Wait()
-	if got := runs.Load(); got != 1 {
-		t.Fatalf("runs = %d; want 1", got)
-	}
-	for range callers {
-		if err := <-errc; !errors.Is(err, want) {
-			t.Fatalf("Cleanup error = %v; want %v", err, want)
-		}
-	}
-}
-
-func TestRegister_ConcurrentWithCleanupDoesNotLoseHooks(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	const count = 64
-	finished := make(chan struct{}, count)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for range count {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			lifecycle.Register(func(context.Context) error {
-				finished <- struct{}{}
-				return nil
-			})
-		}()
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-start
-		if err := lifecycle.Cleanup(context.Background()); err != nil {
-			t.Errorf("Cleanup error = %v; want nil", err)
-		}
-	}()
-	close(start)
-	wg.Wait()
-
-	timeout := time.After(2 * time.Second)
-	for i := range count {
-		select {
-		case <-finished:
-		case <-timeout:
-			t.Fatalf("finished = %d; want %d", i, count)
-		}
-	}
-}
-
-func TestRegister_AfterCleanupUsesBackground(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-
-	got := make(chan context.Context, 1)
-	late := errors.New("late")
-	lifecycle.Register(func(hookCtx context.Context) error {
-		got <- hookCtx
-		return late
-	})
-	select {
-	case hookCtx := <-got:
-		if hookCtx.Done() != nil {
-			t.Fatal("late hook ctx is cancelable; want Background")
-		}
-		if _, ok := hookCtx.Deadline(); ok {
-			t.Fatal("late hook ctx has deadline; want Background")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("late hook did not run")
-	}
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want late hook error discarded", err)
-	}
-}
-
-func TestRegisterCloser(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	want := errors.New("close")
-	var closed atomic.Bool
-	lifecycle.RegisterCloser(closerFunc(func() error { closed.Store(true); return want }))
-	lifecycle.RegisterCloser(closerFunc(func() error { return nil }), Async())
-	err := lifecycle.Cleanup(context.Background())
-	if !errors.Is(err, want) {
-		t.Fatalf("Cleanup error = %v; want %v", err, want)
-	}
-	if !closed.Load() {
-		t.Fatal("closer did not run")
-	}
-}
-
-func TestCleanup_JoinsErrorsAndPanic(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	first, second := errors.New("first"), errors.New("second")
-	var ran atomic.Bool
-	lifecycle.Register(func(context.Context) error { ran.Store(true); return first })
-	lifecycle.Register(func(context.Context) error { panic("boom") })
-	lifecycle.Register(func(context.Context) error { return second }, Async())
-	err := lifecycle.Cleanup(context.Background())
-	if !errors.Is(err, first) || !errors.Is(err, second) {
-		t.Fatalf("Cleanup error = %v; want first and second", err)
-	}
-	if !strings.Contains(err.Error(), "hook panic: boom") {
-		t.Fatalf("Cleanup error = %v; want hook panic: boom", err)
-	}
-	if !ran.Load() {
-		t.Fatal("hook after panic did not run")
-	}
-}
-
-func TestDone(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(0))
-	if lifecycle.Done() != lifecycle.Done() {
-		t.Fatal("Done() returned different channels")
-	}
-	select {
-	case <-lifecycle.Done():
-		t.Fatal("Done closed before Cleanup")
+	case <-done:
+		t.Fatal("owner Done closed by replacement; want open")
 	default:
 	}
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	select {
-	case <-lifecycle.Done():
-	case <-time.After(time.Second):
-		t.Fatal("Done not closed after Cleanup")
-	}
-}
-
-func TestInstancesAreIndependent(t *testing.T) {
-	t.Parallel()
-	first := New(WithPhaseDelay(0))
-	second := New(WithPhaseDelay(0))
-	var firstRuns, secondRuns atomic.Int32
-	first.Register(func(context.Context) error { firstRuns.Add(1); return nil })
-	second.Register(func(context.Context) error { secondRuns.Add(1); return nil })
-	if err := first.Cleanup(context.Background()); err != nil {
-		t.Fatalf("first Cleanup error = %v; want nil", err)
-	}
-	select {
-	case <-second.Done():
-		t.Fatal("second Done closed by first Cleanup")
-	default:
-	}
-	if got := firstRuns.Load(); got != 1 {
-		t.Fatalf("first runs = %d; want 1", got)
-	}
-	if got := secondRuns.Load(); got != 0 {
-		t.Fatalf("second runs = %d; want 0", got)
-	}
-	if err := second.Cleanup(context.Background()); err != nil {
-		t.Fatalf("second Cleanup error = %v; want nil", err)
-	}
-	if got := secondRuns.Load(); got != 1 {
-		t.Fatalf("second runs = %d; want 1", got)
-	}
-}
-
-func TestPhaseDelay_BetweenNonEmptyPhases(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(100 * time.Millisecond))
-	lifecycle.Register(noop, Drain())
-	lifecycle.Register(noop)
-	start := time.Now()
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if elapsed := time.Since(start); elapsed < 70*time.Millisecond {
-		t.Fatalf("Cleanup elapsed %v; want phase delay", elapsed)
-	}
-}
-
-func TestPhaseDelay_NonPositiveDisablesDelay(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name  string
-		delay time.Duration
-	}{
-		{name: "zero", delay: 0},
-		{name: "negative", delay: -time.Second},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			lifecycle := New(WithPhaseDelay(tt.delay))
-			lifecycle.Register(noop, Drain())
-			lifecycle.Register(noop)
-			start := time.Now()
-			if err := lifecycle.Cleanup(context.Background()); err != nil {
-				t.Fatalf("Cleanup(%v) error = %v; want nil", tt.delay, err)
-			}
-			if elapsed := time.Since(start); elapsed >= time.Second {
-				t.Fatalf("Cleanup(%v) elapsed %v; want delay disabled", tt.delay, elapsed)
-			}
-		})
-	}
-}
-
-func TestPhaseDelay_SkippedWhenContextDone(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithTimeout(40*time.Millisecond), WithPhaseDelay(5*time.Second))
-	lifecycle.Register(noop, Drain())
-	var ran atomic.Bool
-	lifecycle.Register(func(context.Context) error { ran.Store(true); return nil })
-	start := time.Now()
-	err := lifecycle.Cleanup(context.Background())
-	if elapsed := time.Since(start); elapsed >= 2*time.Second {
-		t.Fatalf("Cleanup elapsed %v; want phase delay skipped", elapsed)
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Cleanup error = %v; want DeadlineExceeded", err)
-	}
-	if !strings.Contains(err.Error(), "lifecycle cleanup abandoned:") {
-		t.Fatalf("Cleanup error = %v; want abandoned", err)
-	}
-	if ran.Load() {
-		t.Fatal("cleanup hook ran after timeout during phase delay")
-	}
-}
-
-func TestCleanup_AlreadyCanceledContext(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithPhaseDelay(5 * time.Second))
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	asyncStarted := make(chan struct{})
-	var serialRan atomic.Bool
-	lifecycle.Register(func(context.Context) error { serialRan.Store(true); return nil }, Drain())
-	lifecycle.Register(func(context.Context) error {
-		close(asyncStarted)
-		return nil
-	}, Drain(), Async())
-	var laterRan atomic.Bool
-	lifecycle.Register(func(context.Context) error { laterRan.Store(true); return nil })
-
-	start := time.Now()
-	err := lifecycle.Cleanup(ctx)
-	if elapsed := time.Since(start); elapsed >= time.Second {
-		t.Fatalf("Cleanup elapsed %v; want immediate abandon", elapsed)
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Cleanup error = %v; want Canceled", err)
-	}
-	if serialRan.Load() || laterRan.Load() {
-		t.Fatal("serial hook ran on an already canceled context")
-	}
-	select {
-	case <-asyncStarted:
-	case <-time.After(time.Second):
-		t.Fatal("async hook did not start")
-	}
-	select {
-	case <-lifecycle.Done():
-	default:
-		t.Fatal("Done not closed")
-	}
-}
-
-func TestCleanup_AbandonsBlockedHook(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithTimeout(30*time.Millisecond), WithPhaseDelay(0))
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	late := errors.New("late")
-	lifecycle.Register(func(context.Context) error {
-		<-release
-		return late
-	})
-	start := time.Now()
-	err := lifecycle.Cleanup(context.Background())
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("Cleanup elapsed %v; want abandon near timeout", elapsed)
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Cleanup error = %v; want DeadlineExceeded", err)
-	}
-	if !strings.Contains(err.Error(), "lifecycle cleanup abandoned:") {
-		t.Fatalf("Cleanup error = %v; want abandoned", err)
-	}
-	if errors.Is(err, late) {
-		t.Fatalf("Cleanup error = %v; want abandoned hook error discarded", err)
-	}
-	select {
-	case <-lifecycle.Done():
-	default:
-		t.Fatal("Done not closed")
-	}
-}
-
-func TestCleanup_AbandonedStopsLaterHooks(t *testing.T) {
-	t.Parallel()
-	lifecycle := New(WithTimeout(40*time.Millisecond), WithPhaseDelay(0))
-	want := errors.New("closed")
-	var laterSerial, laterPhase atomic.Bool
-	lifecycle.Register(func(context.Context) error { laterSerial.Store(true); return nil }, Drain())
-	lifecycle.Register(func(ctx context.Context) error {
-		<-ctx.Done()
-		return nil
-	}, Drain())
-	lifecycle.Register(func(context.Context) error { return want }, Drain())
-	lifecycle.Register(func(context.Context) error { laterPhase.Store(true); return nil })
-
-	err := lifecycle.Cleanup(context.Background())
-	if !errors.Is(err, want) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Cleanup error = %v; want %v and DeadlineExceeded", err, want)
-	}
-	if !strings.Contains(err.Error(), "lifecycle cleanup abandoned:") {
-		t.Fatalf("Cleanup error = %v; want abandoned", err)
-	}
-	time.Sleep(30 * time.Millisecond)
-	if laterSerial.Load() || laterPhase.Load() {
-		t.Fatalf("laterSerial = %v, laterPhase = %v; want both false", laterSerial.Load(), laterPhase.Load())
-	}
-}
-
-func TestDefaultSignals(t *testing.T) {
-	t.Parallel()
-	want := []os.Signal{syscall.SIGINT, syscall.SIGTERM}
-	if len(DefaultSignals) != len(want) {
-		t.Fatalf("DefaultSignals = %v; want %v", DefaultSignals, want)
-	}
-	for i, signal := range want {
-		if DefaultSignals[i] != signal {
-			t.Fatalf("DefaultSignals = %v; want %v", DefaultSignals, want)
-		}
-	}
-}
-
-func TestWait_ReturnsWhenCleanupFinishes(t *testing.T) {
-	lifecycle := New(WithPhaseDelay(0))
-	want := errors.New("bye")
-	var runs atomic.Int32
-	lifecycle.Register(func(context.Context) error {
-		runs.Add(1)
-		return want
-	})
-	first := make(chan error, 1)
-	second := make(chan error, 1)
-	go func() { first <- lifecycle.Wait(os.Interrupt) }()
-	go func() { second <- lifecycle.Wait(os.Interrupt) }()
-	if err := lifecycle.Cleanup(context.Background()); !errors.Is(err, want) {
-		t.Fatalf("Cleanup error = %v; want %v", err, want)
-	}
-	for _, result := range []<-chan error{first, second} {
-		select {
-		case err := <-result:
-			if !errors.Is(err, want) {
-				t.Fatalf("Wait error = %v; want %v", err, want)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Wait did not return")
-		}
-	}
-	if got := runs.Load(); got != 1 {
-		t.Fatalf("runs = %d; want 1", got)
-	}
-}
-
-func TestPackageAPI_DelegatesToDefault(t *testing.T) {
-	lifecycle := useFreshBootstrap(t)
-	if Default() != lifecycle {
-		t.Fatalf("Default() = %p; want %p", Default(), lifecycle)
-	}
-	var closed atomic.Bool
-	RegisterCloser(closerFunc(func() error { closed.Store(true); return nil }))
-	select {
-	case <-Done():
-		t.Fatal("Done closed before Cleanup")
-	default:
-	}
-	if err := Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if !closed.Load() {
-		t.Fatal("closer did not run on Default")
-	}
-	select {
-	case <-Done():
-	case <-time.After(time.Second):
-		t.Fatal("Done not closed")
-	}
-}
-
-func TestSetDefault_NilIgnored(t *testing.T) {
-	current := useFreshBootstrap(t)
-	SetDefault(nil)
-	if Default() != current {
-		t.Fatal("SetDefault(nil) replaced Default")
-	}
-}
-
-func TestSetDefault_AdoptsBootstrapRegistrations(t *testing.T) {
-	placeholder := useFreshBootstrap(t)
-	var mu sync.Mutex
-	var order []string
-	record := func(name string) Hook {
-		return func(context.Context) error {
-			mu.Lock()
-			order = append(order, name)
-			mu.Unlock()
-			return nil
-		}
-	}
-	Register(record("bootstrap-a"))
-	Register(record("bootstrap-b"))
-	Register(record("bootstrap-drain"), Drain())
-
-	lifecycle := New(WithPhaseDelay(0))
-	lifecycle.Register(record("own"))
-	SetDefault(lifecycle)
-
-	placeholder.mu.Lock()
-	leftover := 0
-	for _, hooks := range placeholder.registered {
-		leftover += len(hooks.serial) + len(hooks.parallel)
-	}
-	placeholder.mu.Unlock()
-	if leftover != 0 {
-		t.Fatalf("bootstrap hooks = %d; want 0", leftover)
-	}
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	want := []string{"bootstrap-drain", "bootstrap-b", "bootstrap-a", "own"}
-	if len(order) != len(want) {
-		t.Fatalf("order = %v; want %v", order, want)
-	}
-	for i := range want {
-		if order[i] != want[i] {
-			t.Fatalf("order = %v; want %v", order, want)
-		}
-	}
-}
-
-func TestSetDefault_AdoptsAsyncHooks(t *testing.T) {
-	useFreshBootstrap(t)
-	asyncStarted := make(chan struct{})
-	serialStarted := make(chan struct{})
-	Register(func(context.Context) error {
-		close(asyncStarted)
-		<-serialStarted
-		return nil
-	}, Async())
-
-	lifecycle := New(WithTimeout(2*time.Second), WithPhaseDelay(0))
-	lifecycle.Register(func(context.Context) error {
-		<-asyncStarted
-		close(serialStarted)
-		return nil
-	})
-	SetDefault(lifecycle)
-	if err := lifecycle.Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-}
-
-func TestSetDefault_DoesNotAdoptOwned(t *testing.T) {
-	useFreshBootstrap(t)
-	first := New(WithPhaseDelay(0))
-	SetDefault(first)
-	var ran atomic.Bool
-	first.Register(func(context.Context) error { ran.Store(true); return nil })
-
-	second := New(WithPhaseDelay(0))
-	SetDefault(second)
-	if err := second.Cleanup(context.Background()); err != nil {
-		t.Fatalf("second Cleanup error = %v; want nil", err)
-	}
-	if ran.Load() {
-		t.Fatal("owned hook migrated to the replacement")
-	}
-	if err := first.Cleanup(context.Background()); err != nil {
-		t.Fatalf("first Cleanup error = %v; want nil", err)
-	}
-	if !ran.Load() {
-		t.Fatal("owned hook did not stay on the original lifecycle")
-	}
-}
-
-func TestSetDefault_SameBootstrapKeepsHooks(t *testing.T) {
-	placeholder := useFreshBootstrap(t)
-	var ran atomic.Bool
-	Register(func(context.Context) error { ran.Store(true); return nil })
-	SetDefault(placeholder)
-	if err := Cleanup(context.Background()); err != nil {
-		t.Fatalf("Cleanup error = %v; want nil", err)
-	}
-	if !ran.Load() {
-		t.Fatal("hook did not run")
-	}
-}
-
-func TestSetDefault_StoppingBootstrapIsNotAdopted(t *testing.T) {
-	useFreshBootstrap(t)
-	release := make(chan struct{})
-	errc := make(chan error, 1)
-	t.Cleanup(func() {
-		close(release)
-		select {
-		case err := <-errc:
-			if err != nil {
-				t.Errorf("bootstrap Cleanup error = %v; want nil", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Error("bootstrap Cleanup did not return")
-		}
-	})
-
-	started := make(chan struct{})
-	var runs atomic.Int32
-	Register(func(context.Context) error {
-		runs.Add(1)
-		close(started)
-		<-release
-		return nil
-	})
-	go func() { errc <- Cleanup(context.Background()) }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("bootstrap hook did not start")
-	}
-
-	next := New(WithPhaseDelay(0))
-	var nextRan atomic.Bool
-	next.Register(func(context.Context) error { nextRan.Store(true); return nil })
-	SetDefault(next)
-	if err := next.Cleanup(context.Background()); err != nil {
-		t.Fatalf("next Cleanup error = %v; want nil", err)
-	}
-	if !nextRan.Load() {
-		t.Fatal("replacement hook did not run")
-	}
-	if got := runs.Load(); got != 1 {
-		t.Fatalf("bootstrap runs = %d; want 1", got)
+	if err := owner.Cleanup(t.Context()); err != nil || closes != 1 {
+		t.Fatalf("owner cleanup=%v closes=%d; want nil, 1", err, closes)
 	}
 }

@@ -1,9 +1,9 @@
 package file
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -48,55 +48,6 @@ func TestNewWriter_RejectsWhenParentIsFile(t *testing.T) {
 	}
 }
 
-func TestNewWriterUniquifiesFilename(t *testing.T) {
-	filename := filepath.Join(t.TempDir(), "app.log")
-	writer, err := NewWriter(filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = writer.Close() })
-	assertUniquifiedFilename(t, filename, writer.Filename)
-
-	other, err := NewWriter(filepath.Join(filepath.Dir(filename), "other.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = other.Close() })
-	if other.Filename == writer.Filename {
-		t.Fatalf("different stems produced the same Filename %q", writer.Filename)
-	}
-}
-
-func TestNewWriterUniquifiesFilenameWithoutExtension(t *testing.T) {
-	filename := filepath.Join(t.TempDir(), "app")
-	writer, err := NewWriter(filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = writer.Close() })
-	assertUniquifiedFilename(t, filename, writer.Filename)
-}
-
-func TestNewWriterSamePathUsesSameUniquifiedName(t *testing.T) {
-	filename := filepath.Join(t.TempDir(), "app.log")
-	first, err := NewWriter(filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = first.Close() })
-	second, err := NewWriter(filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = second.Close() })
-	if first == second {
-		t.Fatal("same path returned the same writer instance; want distinct instances")
-	}
-	if first.Filename != second.Filename {
-		t.Fatalf("Filename = %q, %q; want the same uniquified path", first.Filename, second.Filename)
-	}
-}
-
 func TestNewWriterDefaults(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "app.log")
 	writer, err := NewWriter(filename)
@@ -105,7 +56,9 @@ func TestNewWriterDefaults(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = writer.Close() })
 
-	assertUniquifiedFilename(t, filename, writer.Filename)
+	if writer.Filename != filename {
+		t.Fatalf("Filename = %q; want %q", writer.Filename, filename)
+	}
 	if writer.MaxSize != 100 {
 		t.Fatalf("MaxSize = %d; want 100", writer.MaxSize)
 	}
@@ -139,7 +92,9 @@ func TestNewWriterAppliesOptions(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = writer.Close() })
 
-	assertUniquifiedFilename(t, filename, writer.Filename)
+	if writer.Filename != filename {
+		t.Fatalf("Filename = %q; want %q", writer.Filename, filename)
+	}
 	if writer.MaxSize != 1 {
 		t.Fatalf("MaxSize = %d; want 1", writer.MaxSize)
 	}
@@ -211,6 +166,61 @@ func TestWriterWritesImmediately(t *testing.T) {
 	}
 	if string(data) != "written immediately" {
 		t.Fatalf("file content = %q; want %q", data, "written immediately")
+	}
+}
+
+// TestWriterRotatesAtSizeLimit 验证文件填满后下一条记录触发轮转，前后内容分别保存在备份和活动文件中。
+func TestWriterRotatesAtSizeLimit(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := NewWriter(filepath.Join(dir, "app.log"), WithMaxSize(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	// 先写入一条短记录，再填满已打开的文件，避免首次打开文件的逻辑影响边界判断。
+	full := bytes.Repeat([]byte("a"), 1<<20)
+	for _, chunk := range [][]byte{full[:1], full[1:], []byte("next")} {
+		if n, err := writer.Write(chunk); err != nil || n != len(chunk) {
+			t.Fatalf("Write(%d bytes) = %d, %v; want full write", len(chunk), n, err)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("ReadDir = %d entries, %v; want active file and one backup", len(entries), err)
+	}
+	for _, entry := range entries {
+		want := full
+		if entry.Name() == filepath.Base(writer.Filename) {
+			want = []byte("next")
+		}
+		got, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: read %d bytes, %v; want matching %d bytes", entry.Name(), len(got), err, len(want))
+		}
+	}
+}
+
+// TestWriterRejectsOversizedRecord 验证超限记录不拆分、不写入，也不轮转已有文件。
+func TestWriterRejectsOversizedRecord(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := NewWriter(filepath.Join(dir, "app.log"), WithMaxSize(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	if _, err := writer.Write([]byte("keep")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := writer.Write(make([]byte, (1<<20)+1)); n != 0 || err == nil {
+		t.Fatalf("oversized Write = %d, %v; want 0 and error", n, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ReadDir = %d entries, %v; want only active file", len(entries), err)
+	}
+	got, err := os.ReadFile(writer.Filename)
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("active file = %d bytes, %v; want unchanged content", len(got), err)
 	}
 }
 
@@ -384,27 +394,5 @@ func TestWriterConcurrentWriteAndRotate(t *testing.T) {
 	}
 	if got != writers*writesPer {
 		t.Fatalf("line count = %d; want %d", got, writers*writesPer)
-	}
-}
-
-func assertUniquifiedFilename(t *testing.T, original, got string) {
-	t.Helper()
-	if got == original {
-		t.Fatalf("Filename = %q; want uniquified path", got)
-	}
-	if filepath.Dir(got) != filepath.Dir(original) {
-		t.Fatalf("Filename dir = %q; want %q", filepath.Dir(got), filepath.Dir(original))
-	}
-	ext := filepath.Ext(original)
-	stem := strings.TrimSuffix(filepath.Base(original), ext)
-	base := filepath.Base(got)
-	if !strings.HasPrefix(base, stem+"-") {
-		t.Fatalf("Filename base = %q; want prefix %q", base, stem+"-")
-	}
-	if !strings.HasSuffix(base, ext) {
-		t.Fatalf("Filename base = %q; want suffix %q", base, ext)
-	}
-	if !strings.Contains(base, strconv.Itoa(os.Getpid())) {
-		t.Fatalf("Filename base = %q; want contain pid %d", base, os.Getpid())
 	}
 }
